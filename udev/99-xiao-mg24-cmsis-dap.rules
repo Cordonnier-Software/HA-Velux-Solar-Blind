@@ -1,0 +1,6 @@
+# Seeed Studio XIAO MG24 (Sense) on-board CMSIS-DAP probe: allow non-root flashing
+# (pyOCD / OpenOCD) for members of plugdev and the logged-in user.
+# Install:  sudo cp udev/99-xiao-mg24-cmsis-dap.rules /etc/udev/rules.d/
+#           sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="2886", ATTR{idProduct}=="0062", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0062", MODE="0660", GROUP="plugdev", TAG+="uaccess"

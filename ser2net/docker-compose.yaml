@@ -1,0 +1,23 @@
+# ser2net bridge for the XIAO MG24 Velux controller.
+#   cp .env.example .env   # then set ALLOW_HOSTS
+#   docker compose up -d --build
+services:
+  velux-ser2net:
+    container_name: velux-ser2net
+    build: .
+    ports:
+      - "4001:4001"
+    environment:
+      # Hosts allowed to talk to the board: Home Assistant + this host's LAN IP
+      - ALLOW_HOSTS=${ALLOW_HOSTS:?set ALLOW_HOSTS in .env}
+      # Optional; default is the first /dev/serial/by-id/*XIAO_MG24* device
+      - SERIAL_DEVICE=${SERIAL_DEVICE:-}
+    cap_add:
+      - NET_ADMIN   # for the container-local iptables allowlist in entrypoint.sh
+    volumes:
+      - ./ser2net.yaml:/etc/ser2net/ser2net.yaml.tmpl:ro
+      # Whole /dev so the by-id symlink keeps working after unplug/replug
+      - /dev:/dev
+    device_cgroup_rules:
+      - "c 166:* rmw"   # ttyACM* (USB CDC ACM)
+    restart: unless-stopped

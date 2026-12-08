@@ -1,0 +1,18 @@
+%YAML 1.1
+---
+# Template: entrypoint.sh replaces @SERIAL_DEVICE@ (auto-detected XIAO MG24, or
+# SERIAL_DEVICE from .env) and writes /etc/ser2net/ser2net.yaml.
+# Raw TCP on 4001, 115200 8N1. One client at a time (ser2net default);
+# velux_ha_ctl.py retries if busy. The device is opened per connection, so
+# unplug/replug needs no restart.
+default:
+  name: mdns
+  value: false
+
+connection: &velux
+  accepter: tcp,4001
+  enable: on
+  timeout: 0
+  connector: serialdev,@SERIAL_DEVICE@,115200n81,local
+  options:
+    kickolduser: false

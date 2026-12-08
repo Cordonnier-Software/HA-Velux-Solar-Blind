@@ -1,0 +1,49 @@
+# ==============================================================================
+# Velux solar blind (KLI 312) via XIAO MG24 2.4 GHz io-homecontrol controller
+# ==============================================================================
+# HA package: /config/packages/velux.yaml (loaded by
+# `homeassistant: packages: !include_dir_named packages`), plus
+# /config/velux_ha_ctl.py. Replace SER2NET_HOST with the IP of the machine running
+# the ser2net container (TCP 4001).
+# The skylight is manual, so only the blind is defined.
+#
+# Creates: cover.velux_solar_blind, sensor.velux_blind_position
+
+# Position sensor (last known position stored on the XIAO MG24)
+command_line:
+  - sensor:
+      name: "Velux Blind Position"
+      unique_id: velux_24ghz_blind_position
+      command: "python3 /config/velux_ha_ctl.py --port=tcp://SER2NET_HOST:4001 blind status"
+      value_template: "{{ value_json.position }}"
+      unit_of_measurement: "%"
+      scan_interval: 300
+
+shell_command:
+  velux_cmd: "python3 /config/velux_ha_ctl.py --port=tcp://SER2NET_HOST:4001 {{ device }} {{ action }}"
+  velux_pos: "python3 /config/velux_ha_ctl.py --port=tcp://SER2NET_HOST:4001 {{ device }} pos {{ position | int }}"
+
+template:
+  - cover:
+      - name: "Velux Solar Blind"
+        unique_id: velux_24ghz_solar_blind
+        device_class: blind
+        position: "{{ states('sensor.velux_blind_position') | int(0) }}"
+        open_cover:
+          - action: shell_command.velux_cmd
+            data: { device: blind, action: open }
+          - action: homeassistant.update_entity
+            target: { entity_id: sensor.velux_blind_position }
+        close_cover:
+          - action: shell_command.velux_cmd
+            data: { device: blind, action: close }
+          - action: homeassistant.update_entity
+            target: { entity_id: sensor.velux_blind_position }
+        stop_cover:
+          - action: shell_command.velux_cmd
+            data: { device: blind, action: stop }
+        set_cover_position:
+          - action: shell_command.velux_pos
+            data: { device: blind, position: "{{ position }}" }
+          - action: homeassistant.update_entity
+            target: { entity_id: sensor.velux_blind_position }

@@ -1,0 +1,222 @@
+diff --git a/homeassistant/velux_ha_ctl.py b/homeassistant/velux_ha_ctl.py
+index 97f1e14..b031f02 100755
+--- a/homeassistant/velux_ha_ctl.py
++++ b/homeassistant/velux_ha_ctl.py
+@@ -21,6 +21,10 @@ Usage:
+   python3 velux_ha_ctl.py skylight open
+   python3 velux_ha_ctl.py skylight close
+   python3 velux_ha_ctl.py skylight stop
++
++Remote board via ser2net (raw TCP), e.g. when the XIAO is on another host:
++  python3 velux_ha_ctl.py --port=tcp://<ser2net-host>:4001 status
++  VELUX_PORT=tcp://<ser2net-host>:4001 python3 velux_ha_ctl.py status
+ """
+ 
+ import os
+@@ -29,7 +33,9 @@ import time
+ import glob
+ import fcntl
+ import select
++import socket
+ import termios
++import tempfile
+ 
+ 
+ def find_serial_port():
+@@ -51,7 +57,47 @@ def find_serial_port():
+     raise RuntimeError("No XIAO MG24 serial port found (/dev/serial/by-id/*, /dev/ttyACM*, or /dev/cu.usbmodem*)")
+ 
+ 
++def open_tcp(url, attempts=20):
++    """Connect to a raw ser2net TCP port (tcp://host:port).
++
++    The serial flock() only works when the tty is local, so concurrent Home
++    Assistant calls are serialized with a local lock file instead. ser2net
++    accepts one client at a time, so connections refused or closed right away
++    because the port is busy are retried.
++    """
++    hostport = url[len("tcp://"):].rstrip("/")
++    host, _, port = hostport.rpartition(":")
++    lock_path = os.path.join(
++        tempfile.gettempdir(), "velux_ha_ctl_%s_%s.lock" % (host.replace(":", "_"), port))
++    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
++    fcntl.flock(lock_fd, fcntl.LOCK_EX)  # released when this process exits
++    last_err = None
++    for _ in range(attempts):
++        try:
++            sock = socket.create_connection((host, int(port)), timeout=5)
++            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++            sock.setblocking(False)
++            # ser2net prints a banner and hangs up if another client holds the port
++            r, _, _ = select.select([sock], [], [], 0.15)
++            if r:
++                try:
++                    peek = sock.recv(256, socket.MSG_PEEK)
++                except BlockingIOError:
++                    peek = b"x"
++                if not peek or b"in use" in peek:
++                    sock.close()
++                    time.sleep(0.5)
++                    continue
++            return sock.detach()
++        except OSError as e:
++            last_err = e
++            time.sleep(0.5)
++    raise RuntimeError("Could not connect to %s (%s)" % (url, last_err or "port busy"))
++
++
+ def open_serial(port):
++    if port.startswith("tcp://"):
++        return open_tcp(port)
+     fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+     # Serialize access: HA may poll status while a command is running
+     fcntl.flock(fd, fcntl.LOCK_EX)
+@@ -87,6 +133,8 @@ def send_velux_cmd(fd, cli_line, timeout=6.0):
+         if r:
+             try:
+                 chunk = os.read(fd, 4096)
++                if not chunk:
++                    break  # remote end closed (ser2net hangup / USB unplugged)
+                 out += chunk
+                 if b'"event":"velux_' in out and out.rstrip().endswith(b">"):
+                     break
+@@ -126,8 +174,11 @@ def main():
+                 r, _, _ = select.select([fd], [], [], 0.1)
+                 if r:
+                     try:
+-                        chunk = os.read(fd, 4096).decode(errors="replace")
+-                        buf += chunk
++                        raw = os.read(fd, 4096)
++                        if not raw:
++                            print('{"event":"velux_error","error":"Connection to board closed"}')
++                            return 1
++                        buf += raw.decode(errors="replace")
+                         while "\n" in buf:
+                             line, buf = buf.split("\n", 1)
+                             line_s = line.strip()
+diff --git a/tests/test_velux_ha_ctl.py b/tests/test_velux_ha_ctl.py
+index 58a4eee..2bf1193 100644
+--- a/tests/test_velux_ha_ctl.py
++++ b/tests/test_velux_ha_ctl.py
+@@ -9,6 +9,8 @@ import contextlib
+ import io
+ import json
+ import os
++import select
++import socket
+ import subprocess
+ import sys
+ import threading
+@@ -185,6 +187,112 @@ class TestLocking(unittest.TestCase):
+             dev.close()
+ 
+ 
++class FakeSer2net(threading.Thread):
++    """Minimal stand-in for ser2net in raw TCP mode.
++
++    Relays one TCP client at a time to the fake board's pty. While a client is
++    connected, further clients get "Port already in use" and are closed, as
++    ser2net does with its default max-connections of 1.
++    """
++
++    def __init__(self, tty_path):
++        super().__init__(daemon=True)
++        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        self.srv.bind(("127.0.0.1", 0))
++        self.srv.listen(8)
++        self.url = "tcp://127.0.0.1:%d" % self.srv.getsockname()[1]
++        self.tty = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
++        self.client = None
++        self.rejected = 0
++        self._stop = threading.Event()
++
++    def close(self):
++        self._stop.set()
++        self.join(2)
++        for s in (self.client, self.srv):
++            if s:
++                s.close()
++        os.close(self.tty)
++
++    def run(self):
++        while not self._stop.is_set():
++            fds = [self.srv, self.tty] + ([self.client] if self.client else [])
++            r, _, _ = select.select(fds, [], [], 0.05)
++            if self.srv in r:
++                c, _ = self.srv.accept()
++                if self.client:
++                    c.sendall(b"Port already in use\r\n")
++                    c.close()
++                    self.rejected += 1
++                else:
++                    self.client = c
++            if self.client and self.client in r:
++                data = self.client.recv(4096)
++                if data:
++                    os.write(self.tty, data)
++                else:
++                    self.client.close()
++                    self.client = None
++            if self.tty in r:
++                try:
++                    data = os.read(self.tty, 4096)
++                except BlockingIOError:
++                    data = b""
++                if data and self.client:   # ser2net drops output with no client
++                    self.client.sendall(data)
++
++
++class TestTcpSer2net(unittest.TestCase):
++    def setUp(self):
++        self.dev = FakeDevice()
++        self.dev.start()
++        self.net = FakeSer2net(self.dev.port)
++        self.net.start()
++
++    def tearDown(self):
++        self.net.close()
++        self.dev.close()
++
++    def test_status_over_tcp(self):
++        rc, lines = run_ctl(self.net.url, "status")
++        self.assertEqual(rc, 0)
++        self.assertEqual([json.loads(l)["device"] for l in lines], ["blind", "skylight"])
++
++    def test_port_argument_accepts_tcp_url(self):
++        rc, lines = run_ctl("/dev/nonexistent", "--port=" + self.net.url, "blind", "pos", "40")
++        self.assertEqual(rc, 0)
++        self.assertEqual(self.dev.commands, ["velux blind pos 40"])
++
++    def test_pairing_over_tcp(self):
++        rc, lines = run_ctl(self.net.url, "pair", "blind")
++        self.assertEqual(rc, 0)
++        self.assertEqual(json.loads(lines[-1])["event"], "velux_paired")
++
++    def test_retries_while_another_client_holds_the_port(self):
++        squatter = socket.create_connection(("127.0.0.1", int(self.net.url.rsplit(":", 1)[1])))
++        time.sleep(0.1)
++        threading.Timer(1.0, squatter.close).start()
++        rc, lines = run_ctl(self.net.url, "skylight", "status")
++        self.assertEqual(rc, 0)
++        self.assertGreaterEqual(self.net.rejected, 1)
++        self.assertEqual(json.loads(lines[-1])["device"], "skylight")
++
++    def test_concurrent_processes_are_serialized(self):
++        script = os.path.join(HERE, "..", "homeassistant", "velux_ha_ctl.py")
++        env = dict(os.environ, VELUX_PORT=self.net.url)
++        p1 = subprocess.Popen([sys.executable, script, "blind", "open"],
++                              stdout=subprocess.PIPE, text=True, env=env)
++        time.sleep(0.05)
++        p2 = subprocess.Popen([sys.executable, script, "skylight", "close"],
++                              stdout=subprocess.PIPE, text=True, env=env)
++        p1.communicate(timeout=20)
++        p2.communicate(timeout=20)
++        self.assertEqual((p1.returncode, p2.returncode), (0, 0))
++        self.assertEqual(self.net.rejected, 0, "second process should wait on the lock, not hit ser2net")
++        self.assertEqual(self.dev.commands, ["velux blind open", "velux skylight close"])
++
++
+ class TestPortDiscovery(unittest.TestCase):
+     def test_prefers_serial_by_id(self):
+         paths = {
